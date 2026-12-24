@@ -1,0 +1,10 @@
+# Nightly agent: local state, secrets, and run snapshots — never commit.
+.nightly/
+reports/nightly/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Pipeline artifact (regenerated each run)
+pipeline_cache.pkl

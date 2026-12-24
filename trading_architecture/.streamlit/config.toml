@@ -1,0 +1,13 @@
+# Streamlit native theme — matched to the delivery-engine app family
+# (AIDeliverySystem / PowerBI / Engineering): dark #171b22 base, #4ea1ff
+# accent, Segoe UI. The CSS block in dashboard.py layers the rest (palette
+# strip, colour-tagged sections, hover effects).
+[theme]
+base = "dark"
+primaryColor = "#4ea1ff"
+backgroundColor = "#171b22"
+secondaryBackgroundColor = "#1f242e"
+textColor = "#e7e9ee"
+
+[server]
+headless = true

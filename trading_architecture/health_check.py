@@ -1,0 +1,178 @@
+"""
+health_check.py
+===============
+Read-only system status readout — "is everything healthy and ready to trade?"
+Places nothing, changes nothing; safe to run any time.
+
+    py -3.13 health_check.py
+
+Checks, in order:
+  1. IB Gateway connection (API port 4002) + account NAV / cash / positions
+  2. Today's fills (from the trade journal)
+  3. Pending trade proposals + saved approve/veto decisions (with staleness)
+  4. Kill switch (HALT_TRADING) present?
+  5. Nightly agent enabled + last run
+
+Double-click Health_Check.bat for the same thing with a pause. The dashboard's
+Live Broker → Trade Approvals tab runs this as a subprocess for its readout.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+from pathlib import Path
+
+for _s in ("stdout", "stderr"):          # UTF-8 for the check marks on Windows
+    try:
+        getattr(sys, _s).reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+REPO = Path(__file__).resolve().parent
+os.chdir(REPO)
+
+OK, WARN, BAD, INFO = "[OK]", "[! ]", "[XX]", "  ·"
+
+
+def _read_jsonl(path: Path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except Exception:
+        return []
+
+
+def _rule(title: str):
+    print(f"\n=== {title} " + "=" * max(0, 52 - len(title)))
+
+
+def main() -> int:
+    print("\n" + "=" * 60)
+    print("   QUANTFIN HEALTH CHECK   " + dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
+    print("=" * 60)
+
+    import config
+    from data_loader import IBConfig
+    from execution_engine import ExecutionParams
+
+    ep = ExecutionParams(**config.EXECUTION)
+
+    # ── 1. Gateway + account ────────────────────────────────────────────
+    _rule("IB Gateway & account")
+    snap = {}
+    try:
+        from live_broker import fetch_account_state
+        snap = fetch_account_state(IBConfig(**config.IB))
+    except Exception as e:
+        snap = {"connected": False, "error": str(e)}
+
+    if snap.get("connected"):
+        nav, cash = snap.get("nav"), snap.get("cash")
+        print(f"{OK} Connected — {snap.get('account')} account, port {snap.get('port')}")
+        print(f"{INFO} NAV ${nav:,.2f} | cash ${cash:,.2f} | "
+              f"unrealized P&L ${(snap.get('unrealized_pnl') or 0):,.2f}")
+        pos = snap.get("positions", [])
+        if pos:
+            print(f"{INFO} {len(pos)} open position(s):")
+            for p in pos:
+                print(f"       {p['Symbol']:<6} {p['Qty']:>6} sh  "
+                      f"@avg ${p['Avg Cost']:<9,.2f} now ${p['Price']:<9,.2f} "
+                      f"P&L ${p['Unreal P&L']:+,.2f}")
+        else:
+            print(f"{INFO} No open positions — all cash.")
+    else:
+        print(f"{BAD} NOT connected: {snap.get('error', 'unknown')}")
+        print(f"{INFO} Launch IB Gateway and log in (2FA); API port must be 4002.")
+
+    # ── 2. Today's fills ────────────────────────────────────────────────
+    _rule("Today's fills")
+    fills = _read_jsonl(REPO / "reports" / "trades_journal.jsonl")
+    today = dt.datetime.now().strftime("%Y-%m-%d")
+    todays = [f for f in fills if str(f.get("timestamp", "")).startswith(today)]
+    if todays:
+        print(f"{OK} {len(todays)} fill(s) today:")
+        for f in todays:
+            print(f"       {f.get('side'):<4} {f.get('shares'):>6} "
+                  f"{f.get('ticker'):<6} @ ${f.get('price'):,.2f}")
+    else:
+        print(f"{INFO} No fills recorded today "
+              f"({len(fills)} total in the journal).")
+
+    # ── 3. Proposals & decisions ────────────────────────────────────────
+    _rule("Trade proposals & approvals")
+    pend = {}
+    try:
+        pend = json.loads((REPO / ep.pending_orders_path).read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    orders = pend.get("orders", [])
+    if orders:
+        gen = pend.get("generated", "?")
+        try:
+            age_h = (dt.datetime.now()
+                     - dt.datetime.fromisoformat(gen)).total_seconds() / 3600
+            age = f"{age_h:.0f}h old"
+            stale = age_h > 20
+        except Exception:
+            age, stale = "?", False
+        strat = [o for o in orders if not o.get("protective")]
+        prot = [o for o in orders if o.get("protective")]
+        print(f"{WARN if stale else OK} {len(orders)} proposal(s) "
+              f"(generated {gen}, {age})")
+        if stale:
+            print(f"{INFO} STALE — refresh before ticking (dashboard 'Refresh "
+                  f"proposals', or run execution_engine.py).")
+        print(f"{INFO} {len(strat)} strategy trade(s) need your tick; "
+              f"{len(prot)} protective (auto).")
+        for o in orders:
+            tag = "SHIELD" if o.get("protective") else "      "
+            print(f"       [{tag}] {o.get('category','?'):<16} "
+                  f"{o.get('action')} {o.get('quantity')} {o.get('ticker')}")
+    else:
+        print(f"{INFO} No pending proposals "
+              "(generated by each execution run / Refresh proposals).")
+
+    try:
+        d = json.loads((REPO / ep.approved_trades_path).read_text(encoding="utf-8"))
+        n_allow = sum(1 for x in d.get("decisions", []) if x.get("allow"))
+        print(f"{INFO} Saved decisions: {n_allow} allowed "
+              f"(saved {d.get('timestamp','?')}).")
+    except Exception:
+        print(f"{INFO} No saved approve/veto decisions yet.")
+
+    # ── 4. Kill switch ──────────────────────────────────────────────────
+    _rule("Safety")
+    if (REPO / ep.kill_switch_file).exists():
+        print(f"{WARN} KILL SWITCH ACTIVE ({ep.kill_switch_file}) — trading is "
+              f"halted until you delete this file.")
+    else:
+        print(f"{OK} No kill switch — trading enabled.")
+    print(f"{INFO} Policy: long_only={config.EXECUTION.get('long_only')}, "
+          f"approval gate={'ON' if config.EXECUTION.get('require_approval') else 'off'} "
+          f"(scope {config.EXECUTION.get('approval_scope','increases')}), "
+          f"live-money={'ARMED' if config.EXECUTION.get('allow_live_money') else 'locked'}.")
+    _prof = config.active_risk_profile()
+    print(f"{INFO} Risk profile: {'🚀' if _prof == 'growth' else '🛡'} "
+          f"{_prof.upper()} (dashboard sidebar toggles it; applies at the "
+          f"next 15:45 / 18:30 runs).")
+
+    # ── 5. Nightly agent ────────────────────────────────────────────────
+    _rule("Nightly agent")
+    try:
+        import nightly_agent as na
+        s = na.load_state()
+        print(f"{OK if s.get('enabled') else INFO} enabled={s.get('enabled')} | "
+              f"source={s.get('data_source')} | last run={s.get('last_run')}")
+    except Exception as e:
+        print(f"{INFO} status unavailable ({e})")
+
+    print("\n" + "=" * 60)
+    print("   Health check complete — nothing was traded or changed.")
+    print("=" * 60 + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

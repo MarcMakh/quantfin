@@ -1,0 +1,20 @@
+# Account state, orders, logs and keys: never commit
+.nightly/
+reports/
+*.jsonl
+*.log
+pipeline_log.txt
+HALT_TRADING
+# Guides that name the paper account
+trading_architecture/notebooks/*Checklist.docx
+trading_architecture/notebooks/*Field_Manual.docx
+trading_architecture/notebooks/Trading_System_Updates_2026-07.docx
+
+# Market data (get your own) and generated files
+data/
+*.pkl
+__pycache__/
+.ruff_cache/
+.venv/
+nul
+~$*
